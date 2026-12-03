@@ -75,7 +75,7 @@ const FIND_BY_PHONE = /* GraphQL */ `
   }
 `;
 
-async function findByPhone(e164: string): Promise<FoundCustomer | null> {
+export async function findByPhone(e164: string): Promise<FoundCustomer | null> {
     const data = await adminFetch<{
         customers: { nodes: { id: string; legacyResourceId: string; email: string | null; phone: string | null; metafield: { value: string } | null }[] };
     }>(FIND_BY_PHONE, { q: `phone:${e164}` });

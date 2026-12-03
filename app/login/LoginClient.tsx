@@ -33,7 +33,7 @@ function ErrorBox({ msg }: { msg: string }) {
 
 // ── Main form component ────────────────────────────────────────────────────────
 function LoginForm() {
-    const { goToCheckout } = useCart();
+    const { goToCheckout, lines: cartLines } = useCart();
     const params = useSearchParams();
     const fromParam = params.get("from") ?? "/account";
     const isCheckoutFlow = fromParam === "checkout";
@@ -58,6 +58,16 @@ function LoginForm() {
         if (!loggedIn) {
             setError("Your number is verified, but we couldn't sign you in right now. Please try again in a moment.");
             return;
+        }
+        // Items added before signing in: start the abandoned-cart timer now
+        const cartId = localStorage.getItem("senz8_cart_id");
+        if (cartId && cartLines.length) {
+            await fetch("/api/cart/track", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                credentials: "include",
+                body: JSON.stringify({ cartId }),
+            }).catch(() => null);
         }
         // Full page load (not router.push): components in the root layout, like
         // the cart drawer, only check login status on mount — a client-side

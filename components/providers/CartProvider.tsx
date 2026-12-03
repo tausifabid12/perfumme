@@ -141,6 +141,20 @@ function fmt(amount: string, currencyCode: string) {
   return new Intl.NumberFormat("en-US", { style: "currency", currency: currencyCode }).format(n);
 }
 
+// Abandoned-cart timer: after each cart change, tell the server (it only acts
+// for customers whose WhatsApp number we know). goToCheckout waits for the
+// last one so "Buy now" can't re-arm the timer after checkout has started.
+let pendingTrack: Promise<unknown> = Promise.resolve();
+function trackCartChange(cart: { id: string; lines: { nodes: CartLine[] } }) {
+  const empty = !cart.lines.nodes.some(l => l.quantity > 0);
+  pendingTrack = fetch("/api/cart/track", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify({ cartId: cart.id, empty }),
+  }).catch(() => null);
+}
+
 // ─── Provider ────────────────────────────────────────────────────────────────────
 export function CartProvider({ children }: { children: ReactNode }) {
   const [cartId, setCartId] = useState<string | null>(null);
@@ -189,7 +203,7 @@ export function CartProvider({ children }: { children: ReactNode }) {
         const data = await gql(CREATE_CART_Q, { variantId, qty });
         cart = data?.cartCreate?.cart ?? null;
       }
-      if (cart) { applyCart(cart); setCartOpen(true); }
+      if (cart) { applyCart(cart); setCartOpen(true); trackCartChange(cart); }
     } finally {
       setAdding(false);
     }
@@ -198,14 +212,14 @@ export function CartProvider({ children }: { children: ReactNode }) {
   const removeFromCart = useCallback(async (lineId: string) => {
     if (!cartId) return;
     const data = await gql(REMOVE_LINE_Q, { cartId, lineIds: [lineId] });
-    if (data?.cartLinesRemove?.cart) applyCart(data.cartLinesRemove.cart);
+    if (data?.cartLinesRemove?.cart) { applyCart(data.cartLinesRemove.cart); trackCartChange(data.cartLinesRemove.cart); }
   }, [cartId, applyCart]);
 
   const updateQty = useCallback(async (lineId: string, qty: number) => {
     if (!cartId) return;
     if (qty <= 0) { await removeFromCart(lineId); return; }
     const data = await gql(UPDATE_LINE_Q, { cartId, lines: [{ id: lineId, quantity: qty }] });
-    if (data?.cartLinesUpdate?.cart) applyCart(data.cartLinesUpdate.cart);
+    if (data?.cartLinesUpdate?.cart) { applyCart(data.cartLinesUpdate.cart); trackCartChange(data.cartLinesUpdate.cart); }
   }, [cartId, applyCart, removeFromCart]);
 
   const [otpOpen, setOtpOpen] = useState(false);
@@ -218,6 +232,7 @@ export function CartProvider({ children }: { children: ReactNode }) {
     // Read from storage: callers may run right after addToCart, before state updates
     const id = (typeof window !== "undefined" ? localStorage.getItem(CART_KEY) : null) ?? cartId;
     if (!id) return;
+    await pendingTrack;
 
     const res = await fetch("/api/cart/checkout", {
       method: "POST",

@@ -13,6 +13,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { shopifyFetch } from "@/lib/shopify/client";
 import { verifiedPhone } from "@/lib/whatsapp-otp";
 import { TOKEN_COOKIE } from "@/lib/shopify/auth-cookie";
+import { knownCustomer } from "@/lib/known-customer";
+import { markCheckoutStarted } from "@/lib/abandoned";
 
 const CART_BUYER_IDENTITY_UPDATE = /* GraphQL */ `
   mutation cartBuyerIdentityUpdate($cartId: ID!, $buyerIdentity: CartBuyerIdentityInput!) {
@@ -69,6 +71,13 @@ export async function POST(req: NextRequest) {
             res.cookies.delete(TOKEN_COOKIE);
             return res;
         }
+
+        // From here on it's a checkout: keep watching it as one, so a customer who
+        // opens checkout and leaves at once (before Shopify records an abandoned
+        // checkout) is still reminded. Never block checkout on this.
+        await knownCustomer(req)
+            .then(who => who && markCheckoutStarted(who.gid, who.phone, cartId))
+            .catch(err => console.error("markCheckoutStarted:", err));
 
         return NextResponse.json({ checkoutUrl: cart.checkoutUrl, phone });
     } catch (err) {
