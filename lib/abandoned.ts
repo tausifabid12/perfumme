@@ -262,6 +262,15 @@ class JobState {
         return state;
     }
 
+    /** Read-only view of the state, for dry runs (no lock taken). */
+    static async peek(now: number): Promise<JobState> {
+        const { shop } = await adminFetch<{ shop: { id: string; notified: { jsonValue: Partial<Notified> } | null } }>(SHOP_STATE);
+        return new JobState(shop.id, "dry-run", {
+            checkouts: prune(shop.notified?.jsonValue?.checkouts, now),
+            phones: prune(shop.notified?.jsonValue?.phones, now),
+        });
+    }
+
     /** Same number already got a checkout message recently? */
     recentlyMessaged(phone: string, now: number) {
         const at = this.notified.phones[phone];
@@ -336,7 +345,7 @@ type CheckoutNode = {
     };
 };
 
-async function processCheckouts(state: JobState, now: number, log: string[]) {
+async function processCheckouts(state: JobState, now: number, log: string[], dry: boolean) {
     // Idle ≥ threshold, but only look back 3 days so old checkouts aren't messaged
     const before = new Date(now - afterMs()).toISOString();
     const since = new Date(now - 3 * 86_400_000).toISOString();
@@ -360,7 +369,7 @@ async function processCheckouts(state: JobState, now: number, log: string[]) {
 
             const name = co.customer?.firstName || co.customer?.lastName ? co.customer : (co.shippingAddress ?? co.billingAddress);
             try {
-                await postWebhook(process.env.PINGGO_ABANDONED_CHECKOUT_WEBHOOK_URL, buildPayload({
+                const payload = buildPayload({
                     event: "abandoned_checkout",
                     id: co.id,
                     phone,
@@ -381,7 +390,9 @@ async function processCheckouts(state: JobState, now: number, log: string[]) {
                     currency: co.totalPriceSet.shopMoney.currencyCode,
                     checkoutUrl: co.abandonedCheckoutUrl,
                     lastActivityAt: co.updatedAt,
-                }));
+                });
+                if (dry) { log.push(`would send abandoned_checkout ${co.id}: ${JSON.stringify(payload)}`); continue; }
+                await postWebhook(process.env.PINGGO_ABANDONED_CHECKOUT_WEBHOOK_URL, payload);
                 await state.record(phone, co.id);
                 if (co.customer?.id) await clearCart(co.customer.id).catch(() => null); // don't also send from the cart path
                 log.push(`checkout sent ${co.id}`);
@@ -453,7 +464,9 @@ type PendingCustomer = {
     orders: { nodes: { createdAt: string }[] };
 };
 
-async function processCarts(state: JobState, now: number, log: string[]) {
+async function processCarts(state: JobState | null, now: number, log: string[], dry: boolean) {
+    // In a dry run nothing is posted, recorded or cleared
+    const clear = (id: string) => (dry ? Promise.resolve() : clearCart(id));
     let after: string | null = null;
     do {
         const page: { customers: { nodes: PendingCustomer[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } } } =
@@ -464,28 +477,30 @@ async function processCarts(state: JobState, now: number, log: string[]) {
             try {
                 const phone = normalizeMobile(p?.phone);
                 // No valid number → never post; stop watching
-                if (!p?.cartId || !phone) { await clearCart(c.id); log.push(`cart skip (no number) ${c.id}`); continue; }
+                if (!p?.cartId || !phone) { await clear(c.id); log.push(`cart skip (no number) ${c.id}`); continue; }
 
                 const since = p.checkoutStartedAt ?? p.updatedAt;
                 const lastOrder = c.orders.nodes[0]?.createdAt;
                 if (lastOrder && Date.parse(lastOrder) >= Date.parse(since)) {
-                    await clearCart(c.id); log.push(`cart skip (ordered) ${c.id}`); continue;
+                    await clear(c.id); log.push(`cart skip (ordered) ${c.id}`); continue;
                 }
-                if (now - Date.parse(since) < afterMs()) continue; // not idle long enough yet
+                const idleMin = Math.round((now - Date.parse(since)) / 60_000);
+                if (now - Date.parse(since) < afterMs()) {
+                    log.push(`cart waiting ${c.id}: idle ${idleMin} of ${afterMs() / 60_000} min${p.checkoutStartedAt ? " (checkout started)" : ""}`);
+                    continue;
+                }
 
                 const isCheckout = !!p.checkoutStartedAt;
-                if (isCheckout && state.recentlyMessaged(phone, now)) {
-                    await clearCart(c.id); log.push(`checkout skip (number messaged in last 24h) ${c.id}`); continue;
+                if (isCheckout && state?.recentlyMessaged(phone, now)) {
+                    await clear(c.id); log.push(`checkout skip (number messaged in last 24h) ${c.id}`); continue;
                 }
 
                 const { cart } = await shopifyFetch<CartData>(CART_Q, { id: p.cartId });
                 const lines = cart?.lines.nodes.filter(l => l.quantity > 0) ?? [];
-                if (!cart || !lines.length) { await clearCart(c.id); log.push(`cart skip (empty) ${c.id}`); continue; }
+                if (!cart || !lines.length) { await clear(c.id); log.push(`cart skip (empty) ${c.id}`); continue; }
 
                 const event = isCheckout ? "abandoned_checkout" : "abandoned_cart";
-                await postWebhook(
-                    isCheckout ? process.env.PINGGO_ABANDONED_CHECKOUT_WEBHOOK_URL : process.env.PINGGO_ABANDONED_CART_WEBHOOK_URL,
-                    buildPayload({
+                const payload = buildPayload({
                         event,
                         id: cart.id,
                         phone,
@@ -506,7 +521,11 @@ async function processCarts(state: JobState, now: number, log: string[]) {
                         currency: cart.cost.totalAmount.currencyCode,
                         checkoutUrl: cart.checkoutUrl,
                         lastActivityAt: since,
-                    }),
+                    });
+                if (dry || !state) { log.push(`would send ${event} ${c.id}: ${JSON.stringify(payload)}`); continue; }
+                await postWebhook(
+                    isCheckout ? process.env.PINGGO_ABANDONED_CHECKOUT_WEBHOOK_URL : process.env.PINGGO_ABANDONED_CART_WEBHOOK_URL,
+                    payload,
                 );
                 // Record first: if clearing the tag fails, the next run still won't re-send a checkout
                 if (isCheckout) await state.record(phone);
@@ -520,10 +539,20 @@ async function processCarts(state: JobState, now: number, log: string[]) {
     } while (after);
 }
 
-/** One pass of the job. Returns a short log for the cron response. */
-export async function runAbandonedJob(): Promise<string[]> {
+/**
+ * One pass of the job. Returns a short log.
+ * dry: report what would be sent — posts nothing, records nothing, takes no lock.
+ */
+export async function runAbandonedJob({ dry = false }: { dry?: boolean } = {}): Promise<string[]> {
     const now = Date.now();
     const log: string[] = [];
+
+    if (dry) {
+        const state = await JobState.peek(now);
+        await processCheckouts(state, now, log, true).catch(e => log.push(`checkouts failed: ${(e as Error).message}`));
+        await processCarts(state, now, log, true).catch(e => log.push(`carts failed: ${(e as Error).message}`));
+        return log.length ? log : ["nothing pending"];
+    }
 
     const state = await JobState.acquire(now);
     if (!state) return ["skipped: another run is in progress"];
@@ -531,8 +560,8 @@ export async function runAbandonedJob(): Promise<string[]> {
     try {
         // Checkouts first, so the cart path sees which numbers were just messaged.
         // Independent: one failing (e.g. missing scope) must not stop the other.
-        await processCheckouts(state, now, log).catch(e => log.push(`checkouts failed: ${(e as Error).message}`));
-        await processCarts(state, now, log).catch(e => log.push(`carts failed: ${(e as Error).message}`));
+        await processCheckouts(state, now, log, false).catch(e => log.push(`checkouts failed: ${(e as Error).message}`));
+        await processCarts(state, now, log, false).catch(e => log.push(`carts failed: ${(e as Error).message}`));
     } finally {
         await state.release();
     }
