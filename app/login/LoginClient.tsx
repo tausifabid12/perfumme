@@ -157,7 +157,7 @@ function LoginForm() {
                         fontSize: 14, color: "rgba(245,245,245,0.5)",
                         lineHeight: 1.75, maxWidth: 340, marginBottom: 48,
                     }}>
-                        Sign in or create your account with just your WhatsApp number. No password to remember.
+                        Sign in or create your account with just your mobile number. No password to remember.
                     </p>
 
                     {/* Simple dot list */}
@@ -219,10 +219,10 @@ function LoginForm() {
                             }} />
 
                             <WhatsAppOtpForm
-                                title={isCheckoutFlow ? "Verify to check out" : "Sign in with WhatsApp"}
+                                title={isCheckoutFlow ? "Verify to check out" : "Sign in with your mobile"}
                                 intro={isCheckoutFlow
-                                    ? "Enter your WhatsApp number and we'll send a one-time code to complete your order."
-                                    : "Enter your WhatsApp number and we'll send you a one-time code. No password needed."}
+                                    ? "We'll send a one-time code to your number on WhatsApp or SMS to complete your order."
+                                    : "We'll send a one-time code to your number on WhatsApp or SMS. No password needed."}
                                 verifyLabel={isCheckoutFlow ? "Verify & checkout" : "Verify & sign in"}
                                 onVerified={handleVerified}
                             />

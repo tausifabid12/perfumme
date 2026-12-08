@@ -1,6 +1,6 @@
 /**
  * POST /api/otp/verify  { code }
- * Checks the WhatsApp code. On success:
+ * Checks the sign-in code (sent on WhatsApp or SMS). On success:
  *   • sets wa_verified (lets checkout continue even if login below fails)
  *   • logs the customer into Shopify by phone — finds or creates their account
  *     and signs in with the password we manage (lib/phone-login.ts) — and sets
@@ -12,9 +12,20 @@ import { NextRequest, NextResponse } from "next/server";
 import { checkOtp } from "@/lib/whatsapp-otp";
 import { loginWithPhone } from "@/lib/phone-login";
 import { getBuyerIp, setTokenCookie } from "@/lib/shopify/auth-cookie";
+import { blockedFor, hit } from "@/lib/rate-limit";
+
+const VERIFY_WINDOW_MS = 15 * 60 * 1000;
+const VERIFY_PER_IP = 30; // wrong + right guesses per IP per 15 min
 
 export async function POST(req: NextRequest) {
     const { code } = await req.json().catch(() => ({}));
+
+    const ipKey = `otp-verify:ip:${getBuyerIp(req) ?? "unknown"}`;
+    const blocked = blockedFor(ipKey, VERIFY_PER_IP);
+    if (blocked > 0) {
+        return NextResponse.json({ error: "Too many attempts. Please try again in a few minutes." }, { status: 429 });
+    }
+    hit(ipKey, VERIFY_WINDOW_MS);
 
     // Collects cookie changes; copied onto whichever response we return.
     const jar = NextResponse.json({});

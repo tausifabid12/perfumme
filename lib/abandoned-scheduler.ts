@@ -25,7 +25,8 @@ export function startAbandonedScheduler() {
         running = true;
         try {
             const log = await runAbandonedJob();
-            const notable = log.filter(l => !l.startsWith("cart waiting") && l !== "skipped: another run is in progress");
+            const quiet = /^(cart waiting|checkout waiting|nothing pending|skipped: another run)/;
+            const notable = log.filter(l => !quiet.test(l));
             if (notable.length) console.log("[abandoned]", notable.join(" | "));
         } catch (err) {
             console.error("[abandoned] run failed:", err);

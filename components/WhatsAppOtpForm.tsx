@@ -1,23 +1,29 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ArrowRight, Lock, ShieldCheck } from "lucide-react";
+import { ArrowRight, Lock, MessageSquare, ShieldCheck } from "lucide-react";
 import { FaWhatsapp } from "react-icons/fa";
 
 export type OtpVerified = { phone: string; loggedIn: boolean; isNew?: boolean };
 
 const GOLD = "#D4AF37";
+const WA_GREEN = "#25D366";
 const CODE_LEN = 6;
 
+type Channel = "whatsapp" | "sms";
+const CHANNEL_NAME: Record<Channel, string> = { whatsapp: "WhatsApp", sms: "SMS" };
+
 /**
- * WhatsApp OTP sign-in: number → 6-digit code (Pinggo) → verify.
+ * Phone OTP sign-in: number → 6-digit code → verify. The code goes on
+ * WhatsApp by default; the customer can pick SMS instead, and the server
+ * falls back to the other channel by itself if one fails.
  * Verifying also signs the customer into their Shopify account (created on
  * first use) — see /api/otp/verify. Used by the checkout popup and /login.
  */
 export default function WhatsAppOtpForm({
     onVerified,
-    title = "Sign in with WhatsApp",
-    intro = "Enter your WhatsApp number and we'll send you a one-time code. No password needed.",
+    title = "Sign in with your mobile",
+    intro = "We'll send a one-time code to your number on WhatsApp or SMS. No password needed.",
     verifyLabel = "Verify & continue",
     headingId,
 }: {
@@ -34,7 +40,21 @@ export default function WhatsAppOtpForm({
     const [error, setError] = useState("");
     const [cooldown, setCooldown] = useState(0);
     const [codeFocused, setCodeFocused] = useState(false);
+    const [channel, setChannel] = useState<Channel>("whatsapp"); // customer's choice
+    const [sentVia, setSentVia] = useState<Channel>("whatsapp"); // what actually delivered
+    const [fellBack, setFellBack] = useState(false);
+    const [smsAvailable, setSmsAvailable] = useState(false);
     const codeRef = useRef<HTMLInputElement>(null);
+
+    // Which channels the server has configured (SMS picker hidden if not)
+    useEffect(() => {
+        let live = true;
+        fetch("/api/otp/send", { cache: "no-store" })
+            .then(r => r.ok ? r.json() : null)
+            .then(d => { if (live && Array.isArray(d?.channels)) setSmsAvailable(d.channels.includes("sms")); })
+            .catch(() => {});
+        return () => { live = false; };
+    }, []);
 
     useEffect(() => {
         if (cooldown <= 0) return;
@@ -49,7 +69,7 @@ export default function WhatsAppOtpForm({
     const digits = phone.replace(/\D/g, "");
     const prettyPhone = `+91 ${digits.slice(0, 5)} ${digits.slice(5)}`;
 
-    const sendCode = async () => {
+    const sendCode = async (via: Channel = channel) => {
         setError("");
         if (!/^[6-9]\d{9}$/.test(digits)) { setError("Enter a valid 10-digit mobile number."); return; }
         setLoading(true);
@@ -58,7 +78,7 @@ export default function WhatsAppOtpForm({
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 credentials: "include",
-                body: JSON.stringify({ phone: digits }),
+                body: JSON.stringify({ phone: digits, channel: via }),
             });
             const data = await res.json().catch(() => ({}));
             if (!res.ok) {
@@ -66,7 +86,10 @@ export default function WhatsAppOtpForm({
                 setError(data.error ?? "Couldn't send the code.");
                 return;
             }
+            const used: Channel = data.channel === "sms" ? "sms" : "whatsapp";
+            setChannel(via); setSentVia(used); setFellBack(!!data.fallback);
             setStep("code"); setCode(""); setCooldown(30);
+            setTimeout(() => codeRef.current?.focus(), 50);
         } catch {
             setError("Network error. Please try again.");
         } finally {
@@ -112,6 +135,10 @@ export default function WhatsAppOtpForm({
         if (next.length === CODE_LEN && !loading) verify(next);
     };
 
+    const badgeTone: Channel = step === "phone" ? channel : sentVia;
+    const otherChannel: Channel = sentVia === "whatsapp" ? "sms" : "whatsapp";
+    const canSwitch = smsAvailable;
+
     const phoneBlocked = step === "phone" && cooldown > 0;
     const disabled = loading || phoneBlocked;
 
@@ -119,9 +146,11 @@ export default function WhatsAppOtpForm({
         <div>
             {/* Badge */}
             <div className="inline-flex items-center gap-2 rounded-full px-3 py-1.5 mb-5"
-                style={{ background: "rgba(37,211,102,0.07)", border: "1px solid rgba(37,211,102,0.22)" }}>
-                <FaWhatsapp size={13} color="#25D366" />
-                <span className="text-[9px] font-black uppercase tracking-[0.25em]" style={{ color: "#25D366" }}>
+                style={badgeTone === "sms"
+                    ? { background: "rgba(212,175,55,0.07)", border: "1px solid rgba(212,175,55,0.22)" }
+                    : { background: "rgba(37,211,102,0.07)", border: "1px solid rgba(37,211,102,0.22)" }}>
+                {badgeTone === "sms" ? <MessageSquare size={12} color={GOLD} /> : <FaWhatsapp size={13} color={WA_GREEN} />}
+                <span className="text-[9px] font-black uppercase tracking-[0.25em]" style={{ color: badgeTone === "sms" ? GOLD : WA_GREEN }}>
                     {step === "phone" ? "Secure sign-in" : "Step 2 of 2"}
                 </span>
             </div>
@@ -134,7 +163,7 @@ export default function WhatsAppOtpForm({
             <p className="text-[13px] leading-relaxed mb-7" style={{ color: "rgba(245,245,245,0.5)" }}>
                 {step === "phone" ? intro : (
                     <>
-                        Sent on WhatsApp to <span className="font-bold" style={{ color: "#F5F5F5" }}>{prettyPhone}</span>
+                        Sent {sentVia === "sms" ? "by SMS" : "on WhatsApp"} to <span className="font-bold" style={{ color: "#F5F5F5" }}>{prettyPhone}</span>
                         {" · "}
                         <button type="button" disabled={loading}
                             onClick={() => { setStep("phone"); setError(""); setCode(""); }}
@@ -146,6 +175,13 @@ export default function WhatsAppOtpForm({
                 )}
             </p>
 
+            {step === "code" && fellBack && (
+                <p className="text-[12px] leading-snug rounded-lg px-3.5 py-2.5 mb-4"
+                    style={{ color: "rgba(245,245,245,0.75)", background: "rgba(212,175,55,0.06)", border: "1px solid rgba(212,175,55,0.2)" }}>
+                    {CHANNEL_NAME[channel]} didn&apos;t go through, so we sent your code by {CHANNEL_NAME[sentVia]} instead.
+                </p>
+            )}
+
             <form onSubmit={e => { e.preventDefault(); if (step === "phone") sendCode(); else verify(); }}
                 className="flex flex-col gap-4">
 
@@ -153,7 +189,7 @@ export default function WhatsAppOtpForm({
                     <label className="flex flex-col gap-2">
                         <span className="text-[9px] font-extrabold uppercase tracking-[0.22em]"
                             style={{ color: "rgba(245,245,245,0.4)" }}>
-                            WhatsApp number
+                            Mobile number
                         </span>
                         <div className="flex items-stretch rounded-xl overflow-hidden transition-colors duration-200 focus-within:border-[rgba(212,175,55,0.55)]"
                             style={{ height: 54, background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.1)" }}>
@@ -172,6 +208,29 @@ export default function WhatsAppOtpForm({
                                 style={{ color: "#F5F5F5" }}
                             />
                         </div>
+                        {smsAvailable && (
+                            <div role="radiogroup" aria-label="Send code via" className="grid grid-cols-2 gap-2 mt-1">
+                                {(["whatsapp", "sms"] as const).map(c => {
+                                    const on = channel === c;
+                                    return (
+                                        <button key={c} type="button" role="radio" aria-checked={on}
+                                            onClick={() => setChannel(c)}
+                                            className="flex items-center justify-center gap-2 rounded-xl text-[12px] font-bold cursor-pointer transition-all duration-200"
+                                            style={{
+                                                height: 42,
+                                                color: on ? "#F5F5F5" : "rgba(245,245,245,0.45)",
+                                                background: on ? (c === "whatsapp" ? "rgba(37,211,102,0.08)" : "rgba(212,175,55,0.08)") : "rgba(255,255,255,0.02)",
+                                                border: `1px solid ${on ? (c === "whatsapp" ? "rgba(37,211,102,0.4)" : "rgba(212,175,55,0.45)") : "rgba(255,255,255,0.08)"}`,
+                                            }}>
+                                            {c === "whatsapp"
+                                                ? <FaWhatsapp size={14} color={on ? WA_GREEN : "currentColor"} />
+                                                : <MessageSquare size={13} color={on ? GOLD : "currentColor"} />}
+                                            {CHANNEL_NAME[c]}
+                                        </button>
+                                    );
+                                })}
+                            </div>
+                        )}
                     </label>
                 ) : (
                     /* 6 boxes driven by one transparent input (keeps paste + SMS/WhatsApp autofill working) */
@@ -245,11 +304,23 @@ export default function WhatsAppOtpForm({
                         {cooldown > 0 ? (
                             <span>Resend in <span className="font-bold tabular-nums" style={{ color: "rgba(245,245,245,0.7)" }}>{cooldown}s</span></span>
                         ) : (
-                            <button type="button" onClick={sendCode} disabled={loading}
-                                className="font-bold cursor-pointer underline-offset-4 hover:underline"
-                                style={{ color: GOLD, background: "none", border: "none", padding: 0 }}>
-                                Resend code
-                            </button>
+                            <>
+                                <button type="button" onClick={() => sendCode(sentVia)} disabled={loading}
+                                    className="font-bold cursor-pointer underline-offset-4 hover:underline"
+                                    style={{ color: GOLD, background: "none", border: "none", padding: 0 }}>
+                                    Resend on {CHANNEL_NAME[sentVia]}
+                                </button>
+                                {canSwitch && (
+                                    <>
+                                        {" · "}
+                                        <button type="button" onClick={() => sendCode(otherChannel)} disabled={loading}
+                                            className="font-bold cursor-pointer underline-offset-4 hover:underline"
+                                            style={{ color: GOLD, background: "none", border: "none", padding: 0 }}>
+                                            Get it by {CHANNEL_NAME[otherChannel]}
+                                        </button>
+                                    </>
+                                )}
+                            </>
                         )}
                     </p>
                 )}

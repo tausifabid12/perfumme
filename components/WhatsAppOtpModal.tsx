@@ -43,7 +43,7 @@ export default function WhatsAppOtpModal({
                 <WhatsAppOtpForm
                     headingId="wa-otp-title"
                     title="Verify to check out"
-                    intro="Enter your WhatsApp number and we'll send a one-time code to complete your order."
+                    intro="We'll send a one-time code to your number on WhatsApp or SMS to complete your order."
                     verifyLabel="Verify & checkout"
                     onVerified={async () => {
                         setBusy(true);

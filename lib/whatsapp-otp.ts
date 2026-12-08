@@ -1,5 +1,6 @@
 /**
- * WhatsApp OTP for checkout, sent through the Pinggo API.
+ * Phone OTP for sign-in / checkout. Sent on WhatsApp (Pinggo) by default,
+ * by SMS as fallback or on request (lib/sms-otp.ts) — same code either way.
  *
  * Stateless: the pending code lives in a signed httpOnly cookie (only an HMAC
  * of the code, never the code itself), and a successful check sets a second
@@ -15,6 +16,7 @@
 
 import { createHmac, randomInt, timingSafeEqual } from "crypto";
 import type { NextRequest, NextResponse } from "next/server";
+import { count, hit } from "@/lib/rate-limit";
 
 export const OTP_COOKIE = "wa_otp";
 export const VERIFIED_COOKIE = "wa_verified";
@@ -97,13 +99,17 @@ export function checkOtp(req: NextRequest, res: NextResponse, code: string): Che
         res.cookies.delete(OTP_COOKIE);
         return { ok: false, error: "This code has expired. Please request a new one." };
     }
-    if (pending.a >= MAX_ATTEMPTS) {
+    // Wrong guesses are also counted on the server: the cookie alone could be
+    // replayed (old copy with a=0) to get unlimited attempts.
+    const failKey = `otp-fail:${pending.h}`;
+    const tries = Math.max(pending.a, count(failKey));
+    if (tries >= MAX_ATTEMPTS) {
         res.cookies.delete(OTP_COOKIE);
         return { ok: false, error: "Too many wrong attempts. Please request a new code." };
     }
 
     if (!/^\d{6}$/.test(code) || !safeEqual(codeHash(pending.p, code, pending.e), pending.h)) {
-        const a = pending.a + 1;
+        const a = Math.max(tries + 1, hit(failKey, OTP_TTL_MS));
         res.cookies.set(OTP_COOKIE, sign({ ...pending, a }), cookieOpts(pending.e - Date.now()));
         return { ok: false, error: "Incorrect code.", attemptsLeft: MAX_ATTEMPTS - a };
     }
@@ -117,6 +123,11 @@ export function checkOtp(req: NextRequest, res: NextResponse, code: string): Che
 export function verifiedPhone(req: NextRequest): string | null {
     const v = unsign<{ p: string; e: number }>(req.cookies.get(VERIFIED_COOKIE)?.value);
     return v && Date.now() < v.e ? v.p : null;
+}
+
+export function whatsappConfigured(): boolean {
+    const e = process.env;
+    return !!(e.PINGGO_API_KEY && e.PINGGO_USER_ID && e.PINGGO_VENDOR_PHONE && e.PINGGO_OTP_TEMPLATE);
 }
 
 // ─── Pinggo ──────────────────────────────────────────────────────────────────
@@ -141,6 +152,7 @@ export async function sendOtpWhatsApp(phone: string, code: string): Promise<void
             otpCode: code,
         }),
         cache: "no-store",
+        signal: AbortSignal.timeout(15_000),
     });
 
     const data = await res.json().catch(() => null);
