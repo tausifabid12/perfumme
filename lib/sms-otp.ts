@@ -34,7 +34,7 @@ export async function sendOtpSms(phone: string, code: string): Promise<string | 
     const template = e.SMS_OTP_MESSAGE!;
     if (!/\{otp\}|\{#var#\}/i.test(template)) throw new Error("SMS_OTP_MESSAGE must contain {otp}");
 
-    const body = new URLSearchParams({
+    const params = new URLSearchParams({
         username: e.SMS_API_USERNAME!,
         apikey: e.SMS_API_KEY!,
         apirequest: "Text",
@@ -46,16 +46,26 @@ export async function sendOtpSms(phone: string, code: string): Promise<string | 
         format: "JSON",
     });
 
-    // POST keeps the API key and the code out of URLs / access logs
-    const res = await fetch(e.SMS_API_URL || DEFAULT_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body,
+    // Production logs: grep "[sms-otp]". The code and API key are never logged.
+    const to = `${phone.slice(0, 2)}******${phone.slice(-4)}`;
+    const hide = (t: string) => t.split(code).join("******").split(e.SMS_API_KEY!).join("***");
+    console.log(`[sms-otp] sending to=${to} sender=${e.SMS_SENDER_ID} route=${e.SMS_ROUTE || "TRANS"} template=${e.SMS_TEMPLATE_ID} message="${hide(params.get("message")!)}"`);
+    const started = Date.now();
+
+    // The panel takes a GET with everything in the query (spaces as %20, like a
+    // browser sends it). The URL holds the API key and the code: never log it.
+    const url = `${e.SMS_API_URL || DEFAULT_URL}?${params.toString().replace(/\+/g, "%20")}`;
+    const res = await fetch(url, {
+        method: "GET",
         cache: "no-store",
         signal: AbortSignal.timeout(TIMEOUT_MS),
+    }).catch((err: Error & { cause?: { code?: string } }) => {
+        console.error(`[sms-otp] NO CONNECTION to=${to} after ${Date.now() - started}ms: ${err.name} ${err.message} ${err.cause?.code ?? ""}`);
+        throw err;
     });
 
     const text = await res.text();
+    console.log(`[sms-otp] provider reply to=${to} http=${res.status} ${Date.now() - started}ms body=${hide(text).slice(0, 500) || "(empty)"}`);
     let data: Record<string, unknown> | null = null;
     try { data = JSON.parse(text); } catch { /* plain-text reply */ }
 
@@ -67,7 +77,7 @@ export async function sendOtpSms(phone: string, code: string): Promise<string | 
         (!data && /error|fail|invalid|insufficient|denied/i.test(text)) ||
         !text.trim();
 
-    if (failed) throw new Error(`SMS send failed (${res.status}): ${reply || "empty reply"}`);
+    if (failed) throw new Error(`SMS send failed (${res.status}): ${hide(reply) || "empty reply"}`);
 
     const id = data?.messageid ?? data?.message_id ?? data?.msgid ??
         (data?.data as Record<string, unknown> | undefined)?.messageid;
